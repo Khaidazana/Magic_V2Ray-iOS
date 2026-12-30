@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+PREFIX="@@PREFIX@@"
+APP="$PREFIX/Applications/MagicV2Ray.app"
+
+if command -v uicache >/dev/null 2>&1; then
+    uicache -u "$APP" 2>/dev/null || true
+elif [ -x "$PREFIX/usr/bin/uicache" ]; then
+    "$PREFIX/usr/bin/uicache" -u "$APP" 2>/dev/null || true
+fi
+
+# User data in /var/mobile/Library/MagicV2Ray is intentionally preserved on uninstall.
+exit 0

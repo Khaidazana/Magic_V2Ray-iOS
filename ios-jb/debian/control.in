@@ -1,0 +1,9 @@
+Package: com.magicv2ray.ios
+Name: Magic V2Ray (Jailbreak)
+Version: @@DEB_VERSION@@
+Architecture: @@ARCH@@
+Maintainer: Magic V2Ray iOS Port
+Section: Networking
+Priority: optional
+Description: Magic V2Ray root daemon and WebUI for jailbroken iOS with Xray-core, raw-socket TLS Spoof SNI (tlsspoof), and finalmask rawpacket support.
+Depends: firmware (>= 14.0)

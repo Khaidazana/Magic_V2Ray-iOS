@@ -1,0 +1,33 @@
+#!/bin/sh
+set -e
+
+PREFIX="@@PREFIX@@"
+DATA="/var/mobile/Library/MagicV2Ray"
+PLIST="$PREFIX/Library/LaunchDaemons/com.magicv2ray.daemon.plist"
+APP="$PREFIX/Applications/MagicV2Ray.app"
+
+mkdir -p "$DATA/location_assets"
+chown -R root:mobile "$DATA" 2>/dev/null || chown -R root:wheel "$DATA" 2>/dev/null || true
+chmod 755 "$DATA"
+
+chown root:wheel "$PLIST" 2>/dev/null || true
+chmod 644 "$PLIST"
+
+# Seed geoip.dat / geosite.dat if not already present
+for f in geoip.dat geosite.dat; do
+    if [ ! -f "$DATA/location_assets/$f" ] && [ -f "$PREFIX/usr/share/magicv2ray/$f" ]; then
+        cp "$PREFIX/usr/share/magicv2ray/$f" "$DATA/location_assets/$f"
+        chmod 644 "$DATA/location_assets/$f"
+    fi
+done
+
+launchctl unload -w "$PLIST" 2>/dev/null || true
+launchctl load -w "$PLIST" 2>/dev/null || true
+
+if command -v uicache >/dev/null 2>&1; then
+    uicache -p "$APP" 2>/dev/null || true
+elif [ -x "$PREFIX/usr/bin/uicache" ]; then
+    "$PREFIX/usr/bin/uicache" -p "$APP" 2>/dev/null || true
+fi
+
+exit 0

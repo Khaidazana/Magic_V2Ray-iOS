@@ -1,0 +1,416 @@
+diff --git a/proxy/tun/tun_darwin.go b/proxy/tun/tun_darwin.go
+index a005681..80f85be 100644
+--- a/proxy/tun/tun_darwin.go
++++ b/proxy/tun/tun_darwin.go
+@@ -591,13 +591,13 @@ func findOutboundInterface(tunIndex int, fixedName string) (*net.Interface, erro
+ 		return nil, err
+ 	}
+ 
+-	var ipv6Index int
++	var ipv6Index, fallbackV4Index, fallbackV6Index int
+ 	for _, message := range messages {
+ 		routeMessage, ok := message.(*route.RouteMessage)
+ 		if !ok || routeMessage.Index == tunIndex {
+ 			continue
+ 		}
+-		if routeMessage.Flags&unix.RTF_UP == 0 || routeMessage.Flags&unix.RTF_GATEWAY == 0 {
++		if routeMessage.Flags&unix.RTF_UP == 0 {
+ 			continue
+ 		}
+ 
+@@ -605,16 +605,34 @@ func findOutboundInterface(tunIndex int, fixedName string) (*net.Interface, erro
+ 		if !ok {
+ 			continue
+ 		}
+-		if family == unix.AF_INET {
+-			return usableDarwinInterface(routeMessage.Index)
++		hasGateway := routeMessage.Flags&unix.RTF_GATEWAY != 0
++		if hasGateway {
++			if family == unix.AF_INET {
++				if iface, err := usableDarwinInterface(routeMessage.Index); err == nil {
++					return iface, nil
++				}
++			}
++			if family == unix.AF_INET6 && ipv6Index == 0 {
++				ipv6Index = routeMessage.Index
++			}
++			continue
+ 		}
+-		if family == unix.AF_INET6 && ipv6Index == 0 {
+-			ipv6Index = routeMessage.Index
++		// Point-to-point cellular links on iOS (pdp_ip0) often install a
++		// default route without RTF_GATEWAY; keep them as fallback.
++		if family == unix.AF_INET && fallbackV4Index == 0 {
++			fallbackV4Index = routeMessage.Index
++		}
++		if family == unix.AF_INET6 && fallbackV6Index == 0 {
++			fallbackV6Index = routeMessage.Index
+ 		}
+ 	}
+ 
+-	if ipv6Index != 0 {
+-		return usableDarwinInterface(ipv6Index)
++	for _, idx := range []int{ipv6Index, fallbackV4Index, fallbackV6Index} {
++		if idx != 0 {
++			if iface, err := usableDarwinInterface(idx); err == nil {
++				return iface, nil
++			}
++		}
+ 	}
+ 	return nil, errors.New("default route not found")
+ }
+diff --git a/transport/internet/finalmask/rawpacket/spoof_rawsend.go b/transport/internet/finalmask/rawpacket/spoof_rawsend.go
+index 1c10fae..0d12561 100644
+--- a/transport/internet/finalmask/rawpacket/spoof_rawsend.go
++++ b/transport/internet/finalmask/rawpacket/spoof_rawsend.go
+@@ -3,13 +3,30 @@
+ package rawpacket
+ 
+ import (
++	"encoding/binary"
+ 	"fmt"
+ 	"net/netip"
++	"runtime"
+ 	"sync"
+ 
+ 	"golang.org/x/sys/unix"
+ )
+ 
++// prepareRawIPv4 converts IPv4 ip_len and ip_off to host byte order on Darwin/iOS,
++// matching XNU's historical BSD IP_HDRINCL requirement in rip_output().
++func prepareRawIPv4(packet []byte) []byte {
++	if (runtime.GOOS != "darwin" && runtime.GOOS != "ios") || len(packet) < 20 || packet[0]>>4 != 4 {
++		return packet
++	}
++	out := make([]byte, len(packet))
++	copy(out, packet)
++	totalLen := binary.BigEndian.Uint16(out[2:4])
++	fragOff := binary.BigEndian.Uint16(out[6:8])
++	binary.NativeEndian.PutUint16(out[2:4], totalLen)
++	binary.NativeEndian.PutUint16(out[6:8], fragOff)
++	return out
++}
++
+ type rawSendFD struct {
+ 	fd       int
+ 	sockAddr unix.Sockaddr
+@@ -61,7 +78,7 @@ func (r *rawSendFD) send(packet []byte) error {
+ 	if r.sockAddr == nil {
+ 		return fmt.Errorf("rawpacket: raw sender has no destination")
+ 	}
+-	return unix.Sendto(r.fd, packet, 0, r.sockAddr)
++	return unix.Sendto(r.fd, prepareRawIPv4(packet), 0, r.sockAddr)
+ }
+ 
+ // sendTo sends packet to dstIP, building the socket address per call.
+@@ -79,7 +96,7 @@ func (r *rawSendFD) sendTo(packet []byte, dstIP netip.Addr) error {
+ 	}
+ 	sa := &unix.SockaddrInet4{}
+ 	sa.Addr = dstIP.As4()
+-	return unix.Sendto(r.fd, packet, 0, sa)
++	return unix.Sendto(r.fd, prepareRawIPv4(packet), 0, sa)
+ }
+ 
+ func (r *rawSendFD) close() error {
+diff --git a/transport/internet/finalmask/rawpacket/spoof_rst_darwin.go b/transport/internet/finalmask/rawpacket/spoof_rst_darwin.go
+new file mode 100644
+index 0000000..78ed95f
+--- /dev/null
++++ b/transport/internet/finalmask/rawpacket/spoof_rst_darwin.go
+@@ -0,0 +1,47 @@
++//go:build darwin
++
++package rawpacket
++
++import (
++	"fmt"
++	"log"
++	"os/exec"
++	"strings"
++)
++
++const pfAnchorName = "com.magicv2ray.rawpacket"
++
++// suppressKernelRST suppresses kernel-generated outbound TCP RST packets on
++// port using PF when pfctl is available (macOS or jailbroken iOS with Procursus pfctl).
++func suppressKernelRST(port uint16) bool {
++	if port == 0 {
++		return false
++	}
++	pfctl, err := exec.LookPath("pfctl")
++	if err != nil {
++		log.Printf("[rawpacket] pfctl not found on darwin/ios; skipping kernel RST suppression for port %d", port)
++		return false
++	}
++	rule := fmt.Sprintf("block drop out quick proto tcp from any port %d flags R/R\n", port)
++	cmd := exec.Command(pfctl, "-a", pfAnchorName, "-f", "-")
++	cmd.Stdin = strings.NewReader(rule)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		log.Printf("[rawpacket] pfctl anchor load failed for port %d: %v (%s)", port, err, strings.TrimSpace(string(out)))
++		return false
++	}
++	// Best-effort enable PF; ignores "already enabled" exit status.
++	_ = exec.Command(pfctl, "-e").Run()
++	log.Printf("[rawpacket] installed PF RST suppression anchor %s for port %d", pfAnchorName, port)
++	return true
++}
++
++func restoreKernelRST(port uint16, managed bool) {
++	if !managed {
++		return
++	}
++	pfctl, err := exec.LookPath("pfctl")
++	if err != nil {
++		return
++	}
++	_ = exec.Command(pfctl, "-a", pfAnchorName, "-F", "rules").Run()
++}
+diff --git a/transport/internet/finalmask/rawpacket/spoof_rst_stub.go b/transport/internet/finalmask/rawpacket/spoof_rst_stub.go
+index 3375421..75c1163 100644
+--- a/transport/internet/finalmask/rawpacket/spoof_rst_stub.go
++++ b/transport/internet/finalmask/rawpacket/spoof_rst_stub.go
+@@ -1,4 +1,4 @@
+-//go:build !linux
++//go:build !linux && !darwin
+ 
+ package rawpacket
+ 
+diff --git a/transport/internet/finalmask/rawpacket/spoof_sender.go b/transport/internet/finalmask/rawpacket/spoof_sender.go
+index ea4066e..938fbba 100644
+--- a/transport/internet/finalmask/rawpacket/spoof_sender.go
++++ b/transport/internet/finalmask/rawpacket/spoof_sender.go
+@@ -21,7 +21,7 @@ func newTCPSender(cfg *SpoofSenderConfig) (*tcpSender, error) {
+ 	if len(ips) == 0 {
+ 		ips = []netip.Addr{cfg.SourceIP}
+ 	}
+-	fd, err := openRawSender(ips[0])
++	fd, err := openRawSenderAny()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -54,7 +54,7 @@ func (s *tcpSender) Send(payload []byte, dstIP netip.Addr, dstPort uint16, tcp *
+ 		flags = tcp.clientFlags()
+ 	}
+ 	pkt := BuildTCPPacket(s.srcIP, dstIP, s.srcPort, dstPort, seq, tcp.ack(), flags, payload, s.ttl, s.nextIPID(), flags&TCPFlagSyn != 0)
+-	return s.fd.send(pkt)
++	return s.fd.sendTo(pkt, dstIP)
+ }
+ 
+ func (s *tcpSender) Close() error {
+@@ -78,7 +78,7 @@ func newUDPSender(cfg *SpoofSenderConfig) (*udpSender, error) {
+ 	if len(ips) == 0 {
+ 		ips = []netip.Addr{cfg.SourceIP}
+ 	}
+-	fd, err := openRawSender(ips[0])
++	fd, err := openRawSenderAny()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -100,7 +100,7 @@ func (s *udpSender) nextIPID() uint16 {
+ 
+ func (s *udpSender) Send(payload []byte, dstIP netip.Addr, dstPort uint16, tcp *TCPSimState) error {
+ 	pkt := BuildRawUDP(s.srcIP, dstIP, s.srcPort, dstPort, payload, s.ttl, s.nextIPID())
+-	return s.fd.send(pkt)
++	return s.fd.sendTo(pkt, dstIP)
+ }
+ 
+ func (s *udpSender) Close() error {
+@@ -125,7 +125,7 @@ func newICMPSender(cfg *SpoofSenderConfig) (*icmpSender, error) {
+ 	if len(ips) == 0 {
+ 		ips = []netip.Addr{cfg.SourceIP}
+ 	}
+-	fd, err := openRawSender(ips[0])
++	fd, err := openRawSenderAny()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -153,7 +153,7 @@ func (s *icmpSender) Send(payload []byte, dstIP netip.Addr, dstPort uint16, tcp
+ 	s.seqMu.Unlock()
+ 
+ 	pkt := BuildICMPv4Echo(s.srcIP, dstIP, s.id, seq, payload, s.ttl, s.nextIPID())
+-	return s.fd.send(pkt)
++	return s.fd.sendTo(pkt, dstIP)
+ }
+ 
+ func (s *icmpSender) Close() error {
+@@ -178,7 +178,7 @@ func newICMPv6Sender(cfg *SpoofSenderConfig) (*icmpv6Sender, error) {
+ 	if len(ips) == 0 {
+ 		ips = []netip.Addr{cfg.SourceIP}
+ 	}
+-	fd, err := openRawSender(ips[0])
++	fd, err := openRawSenderAny()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -206,7 +206,7 @@ func (s *icmpv6Sender) Send(payload []byte, dstIP netip.Addr, dstPort uint16, tc
+ 	s.seqMu.Unlock()
+ 
+ 	pkt := BuildICMPv6Echo(s.srcIP, dstIP, s.id, seq, payload, s.ttl, s.nextIPID())
+-	return s.fd.send(pkt)
++	return s.fd.sendTo(pkt, dstIP)
+ }
+ 
+ func (s *icmpv6Sender) Close() error {
+diff --git a/transport/internet/tls/tlsspoof/raw_darwin.go b/transport/internet/tls/tlsspoof/raw_darwin.go
+index 8f14f9a..76d63f3 100644
+--- a/transport/internet/tls/tlsspoof/raw_darwin.go
++++ b/transport/internet/tls/tlsspoof/raw_darwin.go
+@@ -34,6 +34,10 @@ const (
+ 
+ 	darwinXtcpcbSndNxtOffset = 56
+ 	darwinXtcpcbRcvNxtOffset = 80
++
++	// XNU xgen_n kind tags from bsd/sys/socketvar.h
++	darwinXsoInpcb = 0x10
++	darwinXsoTcpcb = 0x20
+ )
+ 
+ // darwinStructSize returns the size of xinpcb_n for the running Darwin kernel.
+@@ -72,7 +76,7 @@ type darwinSpoofer struct {
+ 
+ func newRawSpoofer(conn net.Conn, method Method, confirm confirmConfig, ttl uint8) (rawSpoofer, error) {
+ 	if method == MethodWrongTimestamp {
+-		return nil, errors.New("tls_spoof: wrong-timestamp is not supported on macOS")
++		return nil, errors.New("tls_spoof: wrong-timestamp is not supported on macOS/iOS")
+ 	}
+ 	tcpConn, src, dst, err := tcpEndpoints(conn)
+ 	if err != nil {
+@@ -106,13 +110,18 @@ func (s *darwinSpoofer) ConfirmDrop(timeout time.Duration) (bool, bool, error) {
+ }
+ 
+ // readDarwinTCPSequence scans net.inet.tcp.pcblist_n for the PCB that matches
+-// src -> dst and returns (snd_nxt, rcv_nxt). These live in xtcpcb_n at the end
+-// of each record; see darwin-xnu bsd/netinet/in_pcblist.c:get_pcblist_n.
++// src -> dst and returns (snd_nxt, rcv_nxt). It prefers the self-describing
++// xgen_n TLV stream (ABI-safe across macOS and iOS XNU versions) and falls back
++// to the legacy fixed-stride walk if needed; see darwin-xnu
++// bsd/netinet/in_pcblist.c:get_pcblist_n.
+ func readDarwinTCPSequence(src, dst netip.AddrPort) (uint32, uint32, error) {
+ 	buffer, err := unix.SysctlRaw("net.inet.tcp.pcblist_n")
+ 	if err != nil {
+ 		return 0, 0, func(err error, m string) error { return err }(err, "sysctl net.inet.tcp.pcblist_n")
+ 	}
++	if sendNext, receiveNext, ok := readDarwinTCPSequenceTLV(buffer, src, dst); ok {
++		return sendNext, receiveNext, nil
++	}
+ 	structSize, err := darwinStructSize()
+ 	if err != nil {
+ 		return 0, 0, err
+@@ -121,24 +130,7 @@ func readDarwinTCPSequence(src, dst netip.AddrPort) (uint32, uint32, error) {
+ 	for i := darwinXinpgenSize; i+itemSize <= len(buffer); i += itemSize {
+ 		inpcb := buffer[i : i+darwinXsocketOffset]
+ 		xtcpcb := buffer[i+structSize : i+itemSize]
+-		localPort := binary.BigEndian.Uint16(inpcb[darwinXinpcbLocalPort : darwinXinpcbLocalPort+2])
+-		remotePort := binary.BigEndian.Uint16(inpcb[darwinXinpcbForeignPort : darwinXinpcbForeignPort+2])
+-		if localPort != src.Port() || remotePort != dst.Port() {
+-			continue
+-		}
+-		versionFlag := inpcb[darwinXinpcbVFlag]
+-		var localAddr, remoteAddr netip.Addr
+-		switch {
+-		case versionFlag&0x1 != 0:
+-			localAddr = netip.AddrFrom4([4]byte(inpcb[darwinXinpcbLocalAddr+darwinXinpcbIPv4Offset : darwinXinpcbLocalAddr+darwinXinpcbIPv4Offset+4]))
+-			remoteAddr = netip.AddrFrom4([4]byte(inpcb[darwinXinpcbForeignAddr+darwinXinpcbIPv4Offset : darwinXinpcbForeignAddr+darwinXinpcbIPv4Offset+4]))
+-		case versionFlag&0x2 != 0:
+-			localAddr = netip.AddrFrom16([16]byte(inpcb[darwinXinpcbLocalAddr : darwinXinpcbLocalAddr+16]))
+-			remoteAddr = netip.AddrFrom16([16]byte(inpcb[darwinXinpcbForeignAddr : darwinXinpcbForeignAddr+16]))
+-		default:
+-			continue
+-		}
+-		if localAddr.Unmap() != src.Addr() || remoteAddr.Unmap() != dst.Addr() {
++		if !matchDarwinInpcb(inpcb, src, dst) {
+ 			continue
+ 		}
+ 		sendNext := binary.NativeEndian.Uint32(xtcpcb[darwinXtcpcbSndNxtOffset : darwinXtcpcbSndNxtOffset+4])
+@@ -148,6 +140,66 @@ func readDarwinTCPSequence(src, dst netip.AddrPort) (uint32, uint32, error) {
+ 	return 0, 0, fmt.Errorf("tls_spoof: connection %v->%v not found in pcblist_n", src, dst)
+ }
+ 
++func matchDarwinInpcb(inpcb []byte, src, dst netip.AddrPort) bool {
++	if len(inpcb) < darwinXinpcbLocalAddr+16 {
++		return false
++	}
++	localPort := binary.BigEndian.Uint16(inpcb[darwinXinpcbLocalPort : darwinXinpcbLocalPort+2])
++	remotePort := binary.BigEndian.Uint16(inpcb[darwinXinpcbForeignPort : darwinXinpcbForeignPort+2])
++	if localPort != src.Port() || remotePort != dst.Port() {
++		return false
++	}
++	versionFlag := inpcb[darwinXinpcbVFlag]
++	var localAddr, remoteAddr netip.Addr
++	switch {
++	case versionFlag&0x1 != 0:
++		localAddr = netip.AddrFrom4([4]byte(inpcb[darwinXinpcbLocalAddr+darwinXinpcbIPv4Offset : darwinXinpcbLocalAddr+darwinXinpcbIPv4Offset+4]))
++		remoteAddr = netip.AddrFrom4([4]byte(inpcb[darwinXinpcbForeignAddr+darwinXinpcbIPv4Offset : darwinXinpcbForeignAddr+darwinXinpcbIPv4Offset+4]))
++	case versionFlag&0x2 != 0:
++		localAddr = netip.AddrFrom16([16]byte(inpcb[darwinXinpcbLocalAddr : darwinXinpcbLocalAddr+16]))
++		remoteAddr = netip.AddrFrom16([16]byte(inpcb[darwinXinpcbForeignAddr : darwinXinpcbForeignAddr+16]))
++	default:
++		return false
++	}
++	return localAddr.Unmap() == src.Addr() && remoteAddr.Unmap() == dst.Addr()
++}
++
++func readDarwinTCPSequenceTLV(buffer []byte, src, dst netip.AddrPort) (uint32, uint32, bool) {
++	if len(buffer) < darwinXinpgenSize+8 {
++		return 0, 0, false
++	}
++	off := int(binary.NativeEndian.Uint32(buffer[0:4]))
++	if off < darwinXinpgenSize || off >= len(buffer) {
++		off = darwinXinpgenSize
++	}
++	matched := false
++	for off+8 <= len(buffer) {
++		recLen := int(binary.NativeEndian.Uint32(buffer[off : off+4]))
++		recKind := binary.NativeEndian.Uint32(buffer[off+4 : off+8])
++		if recLen < 8 || off+recLen > len(buffer) {
++			return 0, 0, false
++		}
++		// Trailing xinpgen marks the end of the list.
++		if recLen == darwinXinpgenSize && off+recLen == len(buffer) {
++			break
++		}
++		rec := buffer[off : off+recLen]
++		switch recKind {
++		case darwinXsoInpcb:
++			matched = matchDarwinInpcb(rec, src, dst)
++		case darwinXsoTcpcb:
++			if matched && len(rec) >= darwinXtcpcbRcvNxtOffset+4 {
++				sendNext := binary.NativeEndian.Uint32(rec[darwinXtcpcbSndNxtOffset : darwinXtcpcbSndNxtOffset+4])
++				receiveNext := binary.NativeEndian.Uint32(rec[darwinXtcpcbRcvNxtOffset : darwinXtcpcbRcvNxtOffset+4])
++				return sendNext, receiveNext, true
++			}
++			matched = false
++		}
++		off += recLen
++	}
++	return 0, 0, false
++}
++
+ func openDarwinRawSocket(src, dst netip.AddrPort) (int, unix.Sockaddr, error) {
+ 	if dst.Addr().Is4() {
+ 		return openIPv4RawSocket(dst)
+@@ -172,6 +224,9 @@ func openDarwinRawSocket(src, dst netip.AddrPort) (int, unix.Sockaddr, error) {
+ 
+ func (s *darwinSpoofer) Inject(payload []byte) error {
+ 	if !s.src.Addr().Is4() {
++		if s.ttl > 0 {
++			_ = unix.SetsockoptInt(s.rawFD, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, int(s.ttl))
++		}
+ 		segment, err := buildSpoofTCPSegment(s.method, s.src, s.dst, s.sendNext, s.receiveNext, 0, payload)
+ 		if err != nil {
+ 			return err
+diff --git a/transport/internet/tls/tlsspoof/spoof.go b/transport/internet/tls/tlsspoof/spoof.go
+index 60b362a..21236ea 100644
+--- a/transport/internet/tls/tlsspoof/spoof.go
++++ b/transport/internet/tls/tlsspoof/spoof.go
+@@ -391,8 +391,8 @@ func wrapPermissionError(err error) error {
+ 	switch runtime.GOOS {
+ 	case "linux":
+ 		return fmt.Errorf("%w\n  Hint: run as root, or grant capabilities:\n  sudo setcap cap_net_raw,cap_net_admin+ep /path/to/xray", err)
+-	case "darwin":
+-		return fmt.Errorf("%w\n  Hint: TLS spoofing requires root on macOS. Run with: sudo ./xray", err)
++	case "darwin", "ios":
++		return fmt.Errorf("%w\n  Hint: TLS spoofing requires root on macOS/iOS (jailbroken). Run as root", err)
+ 	case "freebsd":
+ 		return fmt.Errorf("%w\n  Hint: TLS spoofing requires root on FreeBSD. Run with: sudo ./xray", err)
+ 	default:

@@ -1,0 +1,99 @@
+#!/bin/sh
+set -e
+
+PREFIX="@@PREFIX@@"
+PLIST="$PREFIX/Library/LaunchDaemons/com.magicv2ray.daemon.plist"
+BIN="$PREFIX/usr/libexec/magicv2ray/magicv2ray-ios"
+DATA="/var/mobile/Library/MagicV2Ray"
+TOKEN_FILE="$DATA/webui.token"
+LOG_FILE="$DATA/daemon.log"
+
+need_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "Run as root (sudo mv2-ios $*)" >&2
+        exit 1
+    fi
+}
+
+cmd="${1:-help}"
+case "$cmd" in
+    start)
+        need_root "$@"
+        mkdir -p "$DATA"
+        launchctl load -w "$PLIST" 2>/dev/null || true
+        sleep 1
+        echo "Daemon started."
+        [ -f "$TOKEN_FILE" ] && echo "WebUI: $(cat "$TOKEN_FILE")"
+        ;;
+    stop)
+        need_root "$@"
+        launchctl unload -w "$PLIST" 2>/dev/null || true
+        pkill -x magicv2ray-ios 2>/dev/null || true
+        pkill -f "$PREFIX/usr/libexec/magicv2ray/xray" 2>/dev/null || true
+        echo "Daemon stopped."
+        ;;
+    restart)
+        need_root "$@"
+        "$0" stop
+        sleep 1
+        "$0" start
+        ;;
+    status)
+        if pgrep -x magicv2ray-ios >/dev/null 2>&1; then
+            echo "magicv2ray-ios: RUNNING (pid $(pgrep -x magicv2ray-ios | tr '\n' ' '))"
+        else
+            echo "magicv2ray-ios: STOPPED"
+        fi
+        if pgrep -f "$PREFIX/usr/libexec/magicv2ray/xray" >/dev/null 2>&1; then
+            echo "xray-core:      RUNNING (pid $(pgrep -f "$PREFIX/usr/libexec/magicv2ray/xray" | tr '\n' ' '))"
+        else
+            echo "xray-core:      STOPPED"
+        fi
+        if [ -f "$TOKEN_FILE" ]; then
+            echo "WebUI URL:      $(cat "$TOKEN_FILE")"
+        fi
+        ;;
+    url)
+        if [ -f "$TOKEN_FILE" ]; then
+            cat "$TOKEN_FILE"
+        else
+            echo "Daemon token not found. Run: sudo mv2-ios start" >&2
+            exit 1
+        fi
+        ;;
+    logs)
+        tail -n "${2:-100}" "$LOG_FILE" 2>/dev/null || echo "No daemon log yet."
+        ;;
+    set-password)
+        need_root "$@"
+        user="${2:-admin}"
+        printf "Enter password (min 8 chars) for %s: " "$user"
+        stty -echo 2>/dev/null || true
+        IFS= read -r pass
+        stty echo 2>/dev/null || true
+        printf "\n"
+        printf "%s\n" "$pass" | "$BIN" -data "$DATA" -set-password "$user"
+        "$0" restart
+        ;;
+    clear-password)
+        need_root "$@"
+        rm -f "$DATA/auth.json"
+        "$0" restart
+        ;;
+    help|*)
+        cat <<EOF
+Magic V2Ray iOS Jailbreak CLI
+Usage: mv2-ios <command>
+
+Commands:
+  status                 Show daemon, Xray-core status and WebUI URL
+  start                  Start LaunchDaemon
+  stop                   Stop LaunchDaemon and Xray-core
+  restart                Restart LaunchDaemon
+  url                    Print active WebUI URL (with token)
+  logs [lines]           Show last N lines of daemon.log (default 100)
+  set-password [user]    Enable password login (default user: admin)
+  clear-password         Disable password login (revert to local token)
+EOF
+        ;;
+esac

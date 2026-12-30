@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+PREFIX="@@PREFIX@@"
+PLIST="$PREFIX/Library/LaunchDaemons/com.magicv2ray.daemon.plist"
+
+launchctl unload -w "$PLIST" 2>/dev/null || true
+pkill -x magicv2ray-ios 2>/dev/null || true
+pkill -f "$PREFIX/usr/libexec/magicv2ray/xray" 2>/dev/null || true
+
+exit 0

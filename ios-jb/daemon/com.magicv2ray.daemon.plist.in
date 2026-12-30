@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.magicv2ray.daemon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@@PREFIX@@/usr/libexec/magicv2ray/magicv2ray-ios</string>
+		<string>-webroot</string>
+		<string>@@PREFIX@@/usr/share/magicv2ray/webroot</string>
+		<string>-xray</string>
+		<string>@@PREFIX@@/usr/libexec/magicv2ray/xray</string>
+		<string>-data</string>
+		<string>/var/mobile/Library/MagicV2Ray</string>
+		<string>-listen</string>
+		<string>127.0.0.1</string>
+		<string>-port</string>
+		<string>8970</string>
+		<string>-no-browser</string>
+		<string>-token-file</string>
+		<string>/var/mobile/Library/MagicV2Ray/webui.token</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>@@PREFIX@@/usr/sbin:@@PREFIX@@/usr/bin:@@PREFIX@@/sbin:@@PREFIX@@/bin:/usr/sbin:/usr/bin:/sbin:/bin</string>
+		<key>XRAY_LOCATION_ASSET</key>
+		<string>/var/mobile/Library/MagicV2Ray/location_assets</string>
+	</dict>
+	<key>UserName</key>
+	<string>root</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>/var/mobile/Library/MagicV2Ray/daemon.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/mobile/Library/MagicV2Ray/daemon.log</string>
+</dict>
+</plist>

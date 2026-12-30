@@ -1,0 +1,49 @@
+name: Build iOS Jailbreak (.deb)
+
+on:
+  push:
+    paths:
+      - 'ios-jb/**'
+      - 'desktop/**'
+      - 'app/src/main/assets/webroot/**'
+      - '.github/workflows/build-ios-jb.yml'
+  workflow_dispatch:
+    inputs:
+      min_ios:
+        description: 'Minimum iOS version (e.g. 14.0 or 15.0)'
+        required: false
+        default: '14.0'
+
+jobs:
+  build-ios-jb:
+    name: Build Rootless & Rootful .deb (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Xray-core submodule
+        run: git submodule update --init --depth 1 core/xray-core
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/xray-core/go.mod
+          cache-dependency-path: |
+            core/xray-core/go.sum
+            desktop/go.sum
+
+      - name: Install ldid and dpkg
+        run: brew install ldid dpkg
+
+      - name: Build iOS Jailbreak packages
+        env:
+          MIN_IOS: ${{ github.event.inputs.min_ios || '14.0' }}
+        run: |
+          chmod +x ios-jb/build.sh
+          ./ios-jb/build.sh
+
+      - name: Upload .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: magic-v2ray-ios-jb-debs
+          path: ios-jb/dist/*.deb
+          if-no-files-found: error
