@@ -13,11 +13,15 @@ on:
         description: 'Minimum iOS version (e.g. 14.0 or 15.0)'
         required: false
         default: '14.0'
+      runner:
+        description: 'macOS runner label (default macos-15-intel avoids arm64 queue)'
+        required: false
+        default: 'macos-15-intel'
 
 jobs:
   build-ios-jb:
     name: Build Rootless & Rootful .deb (macOS)
-    runs-on: macos-15
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
 
