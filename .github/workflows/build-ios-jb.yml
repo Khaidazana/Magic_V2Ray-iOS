@@ -35,8 +35,13 @@ jobs:
             core/xray-core/go.sum
             desktop/go.sum
 
-      - name: Install ldid and dpkg
-        run: brew install ldid dpkg
+      - name: Install prebuilt ldid (Procursus)
+        run: |
+          ARCH="$(uname -m)"
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}" -o /tmp/ldid
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          ldid 2>&1 | head -n 2 || true
 
       - name: Build iOS Jailbreak packages
         env:

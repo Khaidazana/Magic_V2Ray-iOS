@@ -12,7 +12,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 1
 fi
 
-for tool in xcrun go ldid dpkg-deb; do
+for tool in xcrun go ldid python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Error: required tool '$tool' not found in PATH." >&2
         exit 1
@@ -139,8 +139,12 @@ package_deb() {
 
     local deb_file="$OUT_DIR/magic_v2ray_${DEB_VER}_${variant}_${arch}.deb"
     echo "==> Packaging $deb_file..."
-    dpkg-deb --root-owner-group -Zxz -b "$pkg_root" "$deb_file" 2>/dev/null \
-        || dpkg-deb -Zgzip -b "$pkg_root" "$deb_file"
+    if command -v dpkg-deb >/dev/null 2>&1; then
+        dpkg-deb --root-owner-group -Zxz -b "$pkg_root" "$deb_file" 2>/dev/null \
+            || dpkg-deb -Zgzip -b "$pkg_root" "$deb_file"
+    else
+        python3 "$SCRIPT_DIR/mkdeb.py" "$pkg_root" "$deb_file"
+    fi
 }
 
 package_deb "rootless" "iphoneos-arm64" "/var/jb"
