@@ -75,7 +75,7 @@ echo "==> Compiling magicv2ray-ios (GOOS=ios GOARCH=arm64)..."
 # 4. Build native WKWebView Home Screen app (MagicV2Ray.app)
 echo "==> Compiling MagicV2Ray.app (UIKit + WKWebView)..."
 "$CLANG" $IOS_FLAGS -O2 -fobjc-arc \
-    -framework Foundation -framework UIKit -framework WebKit \
+    -framework Foundation -framework CoreGraphics -framework UIKit -framework WebKit \
     -o "$STAGE/MagicV2Ray.app/MagicV2Ray" \
     "$SCRIPT_DIR/app/main.m"
 
